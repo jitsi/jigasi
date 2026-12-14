@@ -18,6 +18,8 @@
 package org.jitsi.jigasi.visitor;
 
 import org.bouncycastle.util.io.pem.*;
+import org.eclipse.jetty.client.*;
+import org.eclipse.jetty.util.thread.*;
 import org.eclipse.jetty.websocket.client.*;
 import org.eclipse.jetty.websocket.api.*;
 import org.jitsi.jigasi.*;
@@ -29,7 +31,6 @@ import org.json.simple.parser.*;
 
 import java.io.*;
 import java.net.*;
-import java.nio.channels.*;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -40,7 +41,6 @@ import static org.jitsi.jigasi.visitor.StompUtils.*;
  * It implements the necessary parts to use STOMP (https://stomp.github.io/stomp-specification-1.2.html).
  */
 public class WebsocketClient
-    implements Session.Listener
 {
     /**
      * The logger.
@@ -60,23 +60,32 @@ public class WebsocketClient
             = "org.jitsi.jigasi.VISITOR_QUEUE_SERVICE_PRIVATE_KEY_ID";
 
     /**
-     * The private key to use for generating jwt token to access service.
+     * The upper bound of the random delay before the first reconnect, in ms. Each failed attempt doubles it, up to
+     * {@link #MAX_RECONNECT_DELAY_MS}.
      */
-    private static final String privateKeyFilePath;
-    private static final String privateKeyId;
-    static
-    {
-        privateKeyFilePath
-            = JigasiBundleActivator.getConfigurationService().getString(P_NAME_VISITORS_QUEUE_SERVICE_PRIVATE_KEY_PATH);
-        privateKeyId
-            = JigasiBundleActivator.getConfigurationService().getString(P_NAME_VISITORS_QUEUE_SERVICE_PRIVATE_KEY_ID);
-    }
+    private static final long RECONNECT_BASE_DELAY_MS = 5000;
+
+    /**
+     * The upper bound of the random delay before a reconnect, in ms.
+     */
+    private static final long MAX_RECONNECT_DELAY_MS = 60000;
 
     /**
      * The thread pool for heartbeat of the sockets.
      */
     private static final ScheduledExecutorService heartbeatThreadPool = Executors.newScheduledThreadPool(
             1, new CustomizableThreadFactory("stomp-heartbeat-client-thread-", true));
+
+    /**
+     * A timer which will be used to schedule reconnects and the connection to conference after going live.
+     */
+    private static final Timer connectTimer = new Timer("visitors-queue-connect-timer", true);
+
+    /**
+     * The jetty client that every instance uses to connect. A jetty client starts its own thread pool, so it is
+     * created once and never stopped, rather than once per connection attempt.
+     */
+    private static WebSocketClient sharedClient;
 
     /**
      * The call context used to for the current conference.
@@ -94,14 +103,14 @@ public class WebsocketClient
     private final JvbConference conference;
 
     /**
-     * The websocket session used to communicate with the service.
+     * The current connection attempt, or null. Events from any other attempt are ignored.
      */
-    private Session websocketSession;
+    private Connection connection;
 
     /**
      * The last time we saw a message from the server. It should be sending us pings every 15 seconds or so.
      */
-    private long lastServerActivity;
+    private volatile long lastServerActivity;
 
     /**
      * The outgoing heartbeat sent to server interval in ms.
@@ -116,19 +125,34 @@ public class WebsocketClient
     /**
      * The tasks for sending heartbeats, used to cancel the pinger.
      */
-    private ScheduledFuture pinger;
+    private ScheduledFuture<?> pinger;
 
     /**
      * The tasks for checking of received heartbeats, used to cancel the ponger.
      */
-    private ScheduledFuture ponger;
+    private ScheduledFuture<?> ponger;
 
     private final JSONParser jsonParser = new JSONParser();
 
     /**
-     * A timer which will be used to schedule connection to conference after going live.
+     * Set by {@link #disconnect()}. Once set, this instance never connects again.
      */
-    private static final Timer connectTimer = new Timer();
+    private boolean stopped = false;
+
+    /**
+     * The scheduled reconnect, if any. Only one reconnect is pending at a time.
+     */
+    private TimerTask reconnectTask;
+
+    /**
+     * The number of reconnects since the last successful STOMP connect, used for the reconnect backoff.
+     */
+    private int failedAttempts = 0;
+
+    /**
+     * The upper bound of the random delay before the first reconnect, in ms. Tests lower it.
+     */
+    long reconnectBaseDelayMs = RECONNECT_BASE_DELAY_MS;
 
     public WebsocketClient(JvbConference conference, String serviceUrl, CallContext callContext)
     {
@@ -139,81 +163,168 @@ public class WebsocketClient
     }
 
     /**
-     * Connects to the service.
+     * Returns the shared jetty client, and creates and starts it on first use.
+     * @return the started shared client.
+     * @throws Exception if the client cannot be started.
+     */
+    private static synchronized WebSocketClient getSharedClient()
+        throws Exception
+    {
+        if (sharedClient == null)
+        {
+            QueuedThreadPool threadPool = new QueuedThreadPool();
+            threadPool.setName("visitors-queue-ws");
+            threadPool.setDaemon(true);
+
+            HttpClient httpClient = new HttpClient();
+            httpClient.setExecutor(threadPool);
+            httpClient.setScheduler(new ScheduledExecutorScheduler("visitors-queue-ws-scheduler", true));
+
+            WebSocketClient client = new WebSocketClient(httpClient);
+            client.start();
+
+            sharedClient = client;
+        }
+
+        return sharedClient;
+    }
+
+    /**
+     * Connects to the service. Does not block: a failed attempt schedules a reconnect.
      */
     public void connect()
     {
+        Connection conn;
+        synchronized (this)
+        {
+            if (stopped)
+            {
+                return;
+            }
+
+            closeConnection();
+
+            conn = new Connection(this);
+            this.connection = conn;
+        }
+
         try
         {
-            WebSocketClient client = new WebSocketClient();
-            client.start();
-
-            Future<Session> fut = client.connect(this, new URI(this.serviceUrl));
-
-            fut.get(5, TimeUnit.SECONDS);
+            getSharedClient().connect(conn, new URI(this.serviceUrl)).whenComplete((session, error) -> {
+                if (error != null)
+                {
+                    onConnectionFailed(conn, "connect failed: " + error);
+                }
+            });
         }
         catch (Exception e)
         {
             logger.error("Error starting websocket client", e);
+
+            onConnectionFailed(conn, "connect failed: " + e);
         }
     }
 
-    public void disconnect()
+    /**
+     * Disconnects from the service for good: closes the connection, stops the heartbeats and cancels any pending
+     * reconnect.
+     */
+    public synchronized void disconnect()
     {
-        if (this.websocketSession != null)
-        {
-            this.websocketSession.close();
-        }
+        stopped = true;
 
+        cancelReconnect();
+        closeConnection();
+    }
+
+    /**
+     * Closes the current connection, if any, and stops the heartbeats. Events of the closed connection are ignored
+     * from now on.
+     */
+    private synchronized void closeConnection()
+    {
         if (this.pinger != null)
         {
             this.pinger.cancel(false);
+            this.pinger = null;
         }
         if (this.ponger != null)
         {
             this.ponger.cancel(false);
+            this.ponger = null;
+        }
+
+        Connection conn = this.connection;
+        this.connection = null;
+
+        if (conn != null)
+        {
+            conn.close();
         }
     }
 
-    @Override
-    public void onWebSocketClose(int statusCode, String reason)
+    /**
+     * Cancels the pending reconnect, if any.
+     */
+    private synchronized void cancelReconnect()
     {
-        // local close
-        if (statusCode == 1006)
+        if (this.reconnectTask != null)
+        {
+            this.reconnectTask.cancel();
+            this.reconnectTask = null;
+        }
+    }
+
+    /**
+     * Returns the session of the current connection, or null when there is none or it is not open yet.
+     */
+    private synchronized Session getSession()
+    {
+        return this.connection != null ? this.connection.session : null;
+    }
+
+    /**
+     * Called when a connection attempt fails, or an open connection fails or is closed. Schedules a reconnect, once
+     * per attempt: later events of the same attempt, and events of an attempt that is no longer current, are ignored.
+     * @param conn the connection.
+     * @param what what happened, for the log.
+     */
+    private synchronized void onConnectionFailed(Connection conn, String what)
+    {
+        if (stopped || conn != this.connection)
         {
             return;
         }
 
-        logger.error("Visitors queue websocket closed: " + statusCode + " " + reason);
-    }
-
-    @Override
-    public void onWebSocketOpen(Session session)
-    {
-        this.websocketSession = session;
-
-        sendConnect();
-    }
-
-    @Override
-    public void onWebSocketError(Throwable cause)
-    {
-        // local close
-        if (cause instanceof ClosedChannelException)
-        {
-            return;
-        }
-
-        logger.error("Visitors queue websocket error: " + cause);
+        logger.error("Visitors queue websocket " + what);
 
         reconnect();
+    }
+
+    private synchronized void onConnectionOpen(Connection conn, Session session)
+    {
+        if (stopped || conn != this.connection)
+        {
+            // disconnected or replaced while this connect was in progress
+            session.close();
+            return;
+        }
+
+        conn.session = session;
+
+        sendConnect(session);
     }
 
     /**
      * Sends Stomp connect message over the websocket. Includes the jwt to authorize us.
      */
-    private void sendConnect()
+    private void sendConnect(Session session)
     {
+        String privateKeyFilePath = JigasiBundleActivator.getConfigurationService()
+            .getString(P_NAME_VISITORS_QUEUE_SERVICE_PRIVATE_KEY_PATH);
+        String privateKeyId = JigasiBundleActivator.getConfigurationService()
+            .getString(P_NAME_VISITORS_QUEUE_SERVICE_PRIVATE_KEY_ID);
+
         String token;
         try (
                 PemReader pemReader = new PemReader(new InputStreamReader(new FileInputStream(privateKeyFilePath)))
@@ -231,16 +342,14 @@ public class WebsocketClient
             return;
         }
 
-        this.websocketSession.sendText(
-            buildConnectMessage(token, this.heartbeatOutgoing, this.heartbeatIncoming), Callback.NOOP);
+        session.sendText(buildConnectMessage(token, this.heartbeatOutgoing, this.heartbeatIncoming), Callback.NOOP);
     }
 
     /**
      * Receives data over the websocket.
      * @param message the message that is received.
      */
-    @Override
-    public void onWebSocketText(String message)
+    private void onText(String message)
     {
         lastServerActivity = System.currentTimeMillis();
 
@@ -324,17 +433,25 @@ public class WebsocketClient
     /**
      * Starts the executions of sending pings and checking for received pings from server.
      */
-    private void setupHeartbeat()
+    private synchronized void setupHeartbeat()
     {
+        Connection conn = this.connection;
+        if (conn == null)
+        {
+            return;
+        }
+
         if (this.heartbeatOutgoing > 0)
         {
             this.pinger = heartbeatThreadPool.scheduleAtFixedRate(() -> {
-                if (!this.websocketSession.isOpen())
+                Session session = conn.session;
+                if (session == null || !session.isOpen())
                 {
                     return;
                 }
 
-                this.websocketSession.sendBinary(PING_BODY, Callback.from(
+                // a buffer is consumed when sent, so send a copy of the shared one
+                session.sendBinary(PING_BODY.duplicate(), Callback.from(
                     () -> {},
                     cause -> logger.error("Error pinging websocket", cause)));
             }, this.heartbeatOutgoing, this.heartbeatOutgoing, TimeUnit.MILLISECONDS);
@@ -347,9 +464,7 @@ public class WebsocketClient
                 // wait twice the interval to be tolerant of timing inaccuracies
                 if (System.currentTimeMillis() - lastServerActivity > this.heartbeatIncoming * 2)
                 {
-                    logger.error("Visitors queue websocket heartbeat incoming time out");
-
-                    reconnect();
+                    onConnectionFailed(conn, "heartbeat incoming time out");
                 }
             }, this.heartbeatIncoming, this.heartbeatIncoming, TimeUnit.MILLISECONDS);
         }
@@ -359,11 +474,20 @@ public class WebsocketClient
     {
         if (command.equals("CONNECTED"))
         {
+            synchronized (this)
+            {
+                failedAttempts = 0;
+            }
+
             setupHeartbeat();
 
-            this.websocketSession.sendText(
+            Session session = getSession();
+            if (session != null)
+            {
+                session.sendText(
                     buildSubscribeMessage("/secured/conference/visitor/topic."
                             + this.callContext.getRoomJid().toString()), Callback.NOOP);
+            }
         }
         else if (command.equals("MESSAGE"))
         {
@@ -390,7 +514,15 @@ public class WebsocketClient
                             @Override
                             public void run()
                             {
-                                WebsocketClient.this.conference.joinConferenceRoom();
+                                // an exception would stop the shared timer, and with it every reconnect
+                                try
+                                {
+                                    WebsocketClient.this.conference.joinConferenceRoom();
+                                }
+                                catch (Throwable t)
+                                {
+                                    logger.error("Error joining the conference", t);
+                                }
                             }
                         }, (long)(Math.random() * delayMs));
                     }
@@ -401,26 +533,122 @@ public class WebsocketClient
                 logger.error("Error parsing payload:" + body, e);
             }
         }
+        else if (command.equals("ERROR"))
+        {
+            // the server closes the connection after an error, which schedules a reconnect
+            logger.error("Visitors queue error: " + body.replace(END, ""));
+        }
         else
         {
             logger.warn("Unknown command: " + command);
         }
     }
 
-    private void reconnect()
+    /**
+     * Closes the current connection and schedules a new attempt after a random delay, which grows with every
+     * failed attempt.
+     */
+    private synchronized void reconnect()
     {
-        this.disconnect();
-        long delay = (long)(Math.random() * 5000);
+        if (stopped)
+        {
+            return;
+        }
+
+        closeConnection();
+        cancelReconnect();
+
+        long maxDelay = Math.min(MAX_RECONNECT_DELAY_MS, reconnectBaseDelayMs << Math.min(failedAttempts, 4));
+        long delay = (long)(Math.random() * maxDelay);
+        failedAttempts++;
 
         logger.info("Reconnecting visitors queue in " + delay + " ms.");
 
-        connectTimer.schedule(new TimerTask()
+        reconnectTask = new TimerTask()
         {
             @Override
             public void run()
             {
                 connect();
             }
-        }, delay); // let's reconnect randomly in the next 5 seconds
+        };
+        connectTimer.schedule(reconnectTask, delay);
+    }
+
+    /**
+     * One connection attempt to the service. A new attempt gets a new instance, so that late events of an earlier
+     * attempt can be told apart and ignored. Jetty requires a listener class to be public.
+     * Jetty delivers frames to a {@link Session.Listener} only after a demand, which
+     * {@link Session.Listener.AutoDemanding} makes automatically.
+     */
+    public static class Connection
+        implements Session.Listener.AutoDemanding
+    {
+        /**
+         * The client this connection belongs to.
+         */
+        private final WebsocketClient client;
+
+        /**
+         * The session once open, otherwise null.
+         */
+        private volatile Session session;
+
+        /**
+         * Whether {@link #close()} was called.
+         */
+        private volatile boolean closed = false;
+
+        private Connection(WebsocketClient client)
+        {
+            this.client = client;
+        }
+
+        @Override
+        public void onWebSocketOpen(Session session)
+        {
+            if (closed)
+            {
+                session.close();
+                return;
+            }
+
+            client.onConnectionOpen(this, session);
+        }
+
+        @Override
+        public void onWebSocketText(String message)
+        {
+            if (!closed)
+            {
+                client.onText(message);
+            }
+        }
+
+        @Override
+        public void onWebSocketError(Throwable cause)
+        {
+            client.onConnectionFailed(this, "error: " + cause);
+        }
+
+        @Override
+        public void onWebSocketClose(int statusCode, String reason)
+        {
+            client.onConnectionFailed(this, "closed: " + statusCode + " " + reason);
+        }
+
+        /**
+         * Closes the session, if open. A session that opens later is closed when it opens.
+         */
+        void close()
+        {
+            closed = true;
+
+            Session s = this.session;
+            if (s != null)
+            {
+                s.close();
+            }
+        }
     }
 }
