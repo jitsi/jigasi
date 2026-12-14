@@ -1139,7 +1139,7 @@ public class JvbConference
             if (websocketClient != null)
             {
                 gatewaySession.notifyConferenceLive(true);
-                // websocketClient disconnects internally
+                websocketClient.disconnect();
                 websocketClient = null;
             }
 
@@ -1248,6 +1248,11 @@ public class JvbConference
 
                     gatewaySession.notifyConferenceLive(false);
 
+                    if (websocketClient != null)
+                    {
+                        // do not leave the previous client retrying in the background
+                        websocketClient.disconnect();
+                    }
                     websocketClient = new WebsocketClient(this, visitorsQueueServiceUrl, this.callContext);
                     websocketClient.connect();
 
