@@ -227,11 +227,12 @@ public class WebsocketClientTest
         assertEquals(acceptedAtDisconnect, accepted.get(), "client kept connecting after disconnect");
     }
 
-    @Test
-    public void testSubscribesAfterConnected()
-        throws Exception
+    /**
+     * Makes the server accept the websocket, answer the STOMP CONNECT with CONNECTED, and then send the given frame,
+     * if any, after the client subscribes. Every text frame from the client goes to the given queue.
+     */
+    private void serveStomp(BlockingQueue<String> received, String afterSubscribe)
     {
-        BlockingQueue<String> received = new LinkedBlockingQueue<>();
         connectionHandler = socket -> {
             try
             {
@@ -242,6 +243,11 @@ public class WebsocketClientTest
                 received.add(readTextFrame(in));
                 writeTextFrame(out, "CONNECTED\nversion:1.2\nheart-beat:0,0\n\n\u0000");
                 received.add(readTextFrame(in));
+
+                if (afterSubscribe != null)
+                {
+                    writeTextFrame(out, afterSubscribe);
+                }
 
                 // keep the connection open until the client closes it
                 while (in.read() != -1)
@@ -254,6 +260,52 @@ public class WebsocketClientTest
                 // the client closed the connection
             }
         };
+    }
+
+    /**
+     * Returns a STOMP MESSAGE frame that says the conference is live.
+     */
+    private static String liveMessage(long randomDelayMs)
+    {
+        return "MESSAGE\ndestination:/secured/conference/visitor/topic." + ROOM + "\n\n"
+            + "{\"status\":\"live\",\"randomDelayMs\":" + randomDelayMs + "}\u0000";
+    }
+
+    private CallContext newCallContext()
+        throws Exception
+    {
+        CallContext callContext = new CallContext(this);
+        callContext.setRoomName(ROOM);
+        return callContext;
+    }
+
+    /**
+     * Returns a client that counts its joins of the conference instead of joining, and always waits for the whole
+     * random delay.
+     */
+    private WebsocketClient newJoinCountingClient(CallContext callContext, AtomicInteger joins)
+    {
+
+        WebsocketClient client = new WebsocketClient(
+            null, "ws://127.0.0.1:" + server.getLocalPort() + "/visitor/websocket", callContext)
+        {
+            @Override
+            void joinConference()
+            {
+                joins.incrementAndGet();
+            }
+        };
+        client.reconnectBaseDelayMs = 10;
+        client.random = () -> 1.0;
+        return client;
+    }
+
+    @Test
+    public void testSubscribesAfterConnected()
+        throws Exception
+    {
+        BlockingQueue<String> received = new LinkedBlockingQueue<>();
+        serveStomp(received, null);
 
         WebsocketClient client = newClient();
         client.connect();
@@ -270,6 +322,45 @@ public class WebsocketClientTest
         assertTrue(subscribe.startsWith("SUBSCRIBE\n"), subscribe);
         assertTrue(subscribe.contains("/secured/conference/visitor/topic." + ROOM), subscribe);
         assertEquals(1, accepted.get(), "client reconnected");
+    }
+
+    @Test
+    public void testJoinsWhenLive()
+        throws Exception
+    {
+        BlockingQueue<String> received = new LinkedBlockingQueue<>();
+        serveStomp(received, liveMessage(200));
+
+        AtomicInteger joins = new AtomicInteger();
+        WebsocketClient client = newJoinCountingClient(newCallContext(), joins);
+        client.connect();
+
+        waitFor(() -> joins.get() > 0, 10000);
+
+        assertEquals(1, joins.get(), "client did not join the conference when it went live");
+        assertEquals(1, accepted.get(), "client reconnected");
+    }
+
+    @Test
+    public void testNoJoinAfterDisconnect()
+        throws Exception
+    {
+        BlockingQueue<String> received = new LinkedBlockingQueue<>();
+        serveStomp(received, liveMessage(1000));
+
+        AtomicInteger joins = new AtomicInteger();
+        CallContext callContext = newCallContext();
+        WebsocketClient client = newJoinCountingClient(callContext, joins);
+        client.connect();
+
+        // the client marks the call as a visitor when it reads the live message, then waits a second to join
+        waitFor(callContext::isRequestVisitor, 10000);
+        assertTrue(callContext.isRequestVisitor(), "client did not read the live message");
+
+        client.disconnect();
+        Thread.sleep(1500);
+
+        assertEquals(0, joins.get(), "client joined the conference after disconnect");
     }
 
     /**

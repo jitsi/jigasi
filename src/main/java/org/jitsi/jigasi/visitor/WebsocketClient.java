@@ -33,6 +33,7 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.*;
 
 import static org.jitsi.jigasi.visitor.StompUtils.*;
 
@@ -145,6 +146,11 @@ public class WebsocketClient
     private TimerTask reconnectTask;
 
     /**
+     * The scheduled join of the conference after it went live, if any.
+     */
+    private TimerTask joinTask;
+
+    /**
      * The number of reconnects since the last successful STOMP connect, used for the reconnect backoff.
      */
     private int failedAttempts = 0;
@@ -153,6 +159,11 @@ public class WebsocketClient
      * The upper bound of the random delay before the first reconnect, in ms. Tests lower it.
      */
     long reconnectBaseDelayMs = RECONNECT_BASE_DELAY_MS;
+
+    /**
+     * The source of the random delays, between 0 and 1. Tests replace it.
+     */
+    DoubleSupplier random = Math::random;
 
     public WebsocketClient(JvbConference conference, String serviceUrl, CallContext callContext)
     {
@@ -227,13 +238,14 @@ public class WebsocketClient
 
     /**
      * Disconnects from the service for good: closes the connection, stops the heartbeats and cancels any pending
-     * reconnect.
+     * reconnect or join of the conference.
      */
     public synchronized void disconnect()
     {
         stopped = true;
 
         cancelReconnect();
+        cancelJoin();
         closeConnection();
     }
 
@@ -272,6 +284,18 @@ public class WebsocketClient
         {
             this.reconnectTask.cancel();
             this.reconnectTask = null;
+        }
+    }
+
+    /**
+     * Cancels the pending join of the conference, if any.
+     */
+    private synchronized void cancelJoin()
+    {
+        if (this.joinTask != null)
+        {
+            this.joinTask.cancel();
+            this.joinTask = null;
         }
     }
 
@@ -500,31 +524,7 @@ public class WebsocketClient
                     JSONObject obj = (JSONObject)o;
                     if (obj.get("status").equals("live"))
                     {
-                        logger.info("Conference is live now.");
-
-                        WebsocketClient.this.callContext.setRequestVisitor(true);
-
-                        Long delayMs = (Long)obj.get("randomDelayMs");
-                        // now let's connect as a visitor after some random delay.
-
-                        disconnect();
-
-                        connectTimer.schedule(new TimerTask()
-                        {
-                            @Override
-                            public void run()
-                            {
-                                // an exception would stop the shared timer, and with it every reconnect
-                                try
-                                {
-                                    WebsocketClient.this.conference.joinConferenceRoom();
-                                }
-                                catch (Throwable t)
-                                {
-                                    logger.error("Error joining the conference", t);
-                                }
-                            }
-                        }, (long)(Math.random() * delayMs));
+                        onLive((Long)obj.get("randomDelayMs"));
                     }
                 }
             }
@@ -545,6 +545,52 @@ public class WebsocketClient
     }
 
     /**
+     * The conference is live: disconnects and joins the conference as a visitor after a random delay, so that the
+     * waiting participants do not all join at once.
+     * @param maxDelayMs the upper bound of the delay, in ms.
+     */
+    private synchronized void onLive(Long maxDelayMs)
+    {
+        if (stopped)
+        {
+            // the call ended while this message was being handled
+            return;
+        }
+
+        logger.info("Conference is live now.");
+
+        this.callContext.setRequestVisitor(true);
+
+        disconnect();
+
+        joinTask = new TimerTask()
+        {
+            @Override
+            public void run()
+            {
+                // an exception would stop the shared timer, and with it every reconnect
+                try
+                {
+                    joinConference();
+                }
+                catch (Throwable t)
+                {
+                    logger.error("Error joining the conference", t);
+                }
+            }
+        };
+        connectTimer.schedule(joinTask, maxDelayMs != null ? (long)(random.getAsDouble() * maxDelayMs) : 0);
+    }
+
+    /**
+     * Joins the conference, after it went live.
+     */
+    void joinConference()
+    {
+        this.conference.joinConferenceRoom();
+    }
+
+    /**
      * Closes the current connection and schedules a new attempt after a random delay, which grows with every
      * failed attempt.
      */
@@ -559,7 +605,7 @@ public class WebsocketClient
         cancelReconnect();
 
         long maxDelay = Math.min(MAX_RECONNECT_DELAY_MS, reconnectBaseDelayMs << Math.min(failedAttempts, 4));
-        long delay = (long)(Math.random() * maxDelay);
+        long delay = (long)(random.getAsDouble() * maxDelay);
         failedAttempts++;
 
         logger.info("Reconnecting visitors queue in " + delay + " ms.");
