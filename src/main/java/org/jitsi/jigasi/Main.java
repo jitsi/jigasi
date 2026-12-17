@@ -50,10 +50,9 @@ import org.jitsi.osgi.framework.*;
 import org.jitsi.service.configuration.*;
 import org.jitsi.service.libjitsi.*;
 import org.jitsi.service.neomedia.*;
+import org.jitsi.xmpp.Smack;
 import org.jivesoftware.smack.*;
 import org.jivesoftware.smack.debugger.*;
-import org.jivesoftware.smack.parsing.*;
-import org.jivesoftware.smack.roster.Roster;
 import org.jivesoftware.smack.tcp.*;
 import org.osgi.framework.*;
 import org.osgi.framework.launch.*;
@@ -257,10 +256,10 @@ public class Main
         System.setProperty(deviceSystemPackage + ".PulseAudioSystem.disabled", "true");
         System.setProperty(deviceSystemPackage + ".PortAudioSystem.disabled", "true");
 
-        setUpXmppParsing();
-
         // disable smack packages before loading smack
         disableSmackProviders();
+
+        initializeSmack();
 
         ReflectionDebuggerFactory.setDebuggerClass(JulDebugger.class);
         SmackConfiguration.setDefaultReplyTimeout(15000);
@@ -353,50 +352,15 @@ public class Main
     }
 
     /**
-     * The maximum number of bare JIDs for which the roster of a connection keeps the presence of entities that are
-     * not in the roster. Smack creates a roster for each connection and keeps the last presences of other entities in
-     * it. The code of Jigasi does not read these presences. The Jabber provider of jitsi-desktop reads them only for
-     * features that Jigasi does not use: outgoing Jabber calls, contacts of a one-to-one chat, and the capabilities of
-     * a contact. Jigasi creates calls only with the SIP provider. The default limit is 1024 bare JIDs, with up to 32
-     * resources each. Smack does not accept 0.
+     * Sets the limits of the XML parser and of the roster, and the parsing exception callback, with
+     * {@code org.jitsi.xmpp.Smack.initialize} of jitsi-xmpp-extensions, as the other Jitsi XMPP apps do. Jigasi does
+     * not use the {@code JitsiXmppStringprep} of jitsi-xmpp-extensions, so the argument is false. Must run before
+     * Smack creates a connection, because a roster reads its limits when it is created, and a JDK XML parser factory
+     * reads the limits when it is created.
      */
-    static final int NON_ROSTER_PRESENCE_MAP_MAX_SIZE = 1;
-
-    /**
-     * The maximum number of presences (resources) that the roster of a connection keeps for one entity that is not in
-     * the roster. The default is 32. The value must be at least 1.
-     */
-    static final int NON_ROSTER_ENTITY_PRESENCES_MAX_SIZE = 1;
-
-    /**
-     * Sets the defaults of the XML parser of the JDK and of Smack for the XMPP streams of the connections. The values
-     * are the same as the values that {@code org.jitsi.xmpp.Smack.initialize} of jitsi-xmpp-extensions sets for the XML
-     * parser, the parsing exception callback and the roster. Must run before Smack creates a connection, because a
-     * roster reads its limits when it is created, and a JDK XML parser factory reads the limits when it is created.
-     */
-    static void setUpXmppParsing()
+    static void initializeSmack()
     {
-        // An XMPP stream is one XML document for the lifetime of the connection, and most limits of the JDK XML parser
-        // count for each document. Remove or raise the limits. The value 0 means "no limit".
-        System.setProperty("jdk.xml.entityExpansionLimit", "0");
-        System.setProperty("jdk.xml.maxOccurLimit", "0");
-        System.setProperty("jdk.xml.totalEntitySizeLimit", "0");
-        System.setProperty("jdk.xml.entityReplacementLimit", "0");
-        // The defaults of these two are "no limit" up to JDK 23, and 100000 and 100 from JDK 24. The parser counts
-        // each built-in entity reference (for example "&amp;") against "jdk.xml.maxGeneralEntitySizeLimit".
-        System.setProperty("jdk.xml.maxGeneralEntitySizeLimit", "0");
-        System.setProperty("jdk.xml.maxElementDepth", "0");
-        // Do not use 0 for "jdk.xml.maxXMLNameLimit": JDK 17 and older reject each namespace with it. The other
-        // property gets the same value.
-        System.setProperty("jdk.xml.maxXMLNameLimit", Integer.toString(Integer.MAX_VALUE));
-        System.setProperty("jdk.xml.elementAttributeLimit", Integer.toString(Integer.MAX_VALUE));
-
-        // If Smack cannot parse a stanza, log a bounded record and continue. The default of Smack is to close the
-        // connection.
-        SmackConfiguration.setDefaultParsingExceptionCallback(new ExceptionLoggingCallback());
-
-        Roster.setDefaultNonRosterPresenceMapMaxSize(NON_ROSTER_PRESENCE_MAP_MAX_SIZE);
-        Roster.setDefaultNonRosterEntityPresencesMaxSize(NON_ROSTER_ENTITY_PRESENCES_MAX_SIZE);
+        Smack.INSTANCE.initialize(false);
     }
 
     /**
