@@ -19,14 +19,14 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <slf4j.version>1.7.36</slf4j.version>
     <junit.version>5.8.2</junit.version>
-    <smack.version>4.4.8-jitsi-4</smack.version>
+    <smack.version>4.4.8-jitsi-7</smack.version>
     <jxmppVersion>1.0.3</jxmppVersion>
-    <jicoco.version>1.1-179-g52cf6ef</jicoco.version>
-    <jitsi-utils.version>1.0-153-gd5c0102</jitsi-utils.version>
-    <jackson.version>2.21.5</jackson.version>
+    <jicoco.version>1.1-193-g9b9afd2</jicoco.version>
+    <jitsi-utils.version>1.0-163-g5babc2c</jitsi-utils.version>
+    <jackson.version>2.21.7</jackson.version>
     <kotlin.version>2.4.20</kotlin.version>
     <!-- Match jicoco's jetty version. -->
-    <jetty.version>12.0.35</jetty.version>
+    <jetty.version>12.0.41</jetty.version>
     <oci-sdk.version>3.86.1</oci-sdk.version>
   </properties>
 
@@ -259,7 +259,7 @@
     <dependency>
       <groupId>${project.groupId}</groupId>
       <artifactId>ice4j</artifactId>
-      <version>3.2-19-gccf6bd6</version>
+      <version>3.2-34-g03a50eb</version>
     </dependency>
     <dependency>
       <groupId>org.opentelecoms.sip</groupId>
@@ -394,7 +394,7 @@
     <dependency>
       <groupId>${project.groupId}</groupId>
       <artifactId>jitsi-xmpp-extensions</artifactId>
-      <version>1.0-124-g024f15d</version>
+      <version>1.0-136-g1a3ea16</version>
     </dependency>
     <dependency>
       <groupId>org.slf4j</groupId>
