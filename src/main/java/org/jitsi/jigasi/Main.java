@@ -50,6 +50,7 @@ import org.jitsi.osgi.framework.*;
 import org.jitsi.service.configuration.*;
 import org.jitsi.service.libjitsi.*;
 import org.jitsi.service.neomedia.*;
+import org.jitsi.xmpp.Smack;
 import org.jivesoftware.smack.*;
 import org.jivesoftware.smack.debugger.*;
 import org.jivesoftware.smack.tcp.*;
@@ -255,15 +256,10 @@ public class Main
         System.setProperty(deviceSystemPackage + ".PulseAudioSystem.disabled", "true");
         System.setProperty(deviceSystemPackage + ".PortAudioSystem.disabled", "true");
 
-        System.setProperty("jdk.xml.entityExpansionLimit", "0");
-        System.setProperty("jdk.xml.maxOccurLimit", "0");
-        System.setProperty("jdk.xml.elementAttributeLimit", "524288");
-        System.setProperty("jdk.xml.totalEntitySizeLimit", "0");
-        System.setProperty("jdk.xml.maxXMLNameLimit", "524288");
-        System.setProperty("jdk.xml.entityReplacementLimit", "0");
-
         // disable smack packages before loading smack
         disableSmackProviders();
+
+        initializeSmack();
 
         ReflectionDebuggerFactory.setDebuggerClass(JulDebugger.class);
         SmackConfiguration.setDefaultReplyTimeout(15000);
@@ -353,6 +349,18 @@ public class Main
         }
         fw.start();
         return fw;
+    }
+
+    /**
+     * Sets the limits of the XML parser and of the roster, and the parsing exception callback, with
+     * {@code org.jitsi.xmpp.Smack.initialize} of jitsi-xmpp-extensions, as the other Jitsi XMPP apps do. Jigasi does
+     * not use the {@code JitsiXmppStringprep} of jitsi-xmpp-extensions, so the argument is false. Must run before
+     * Smack creates a connection, because a roster reads its limits when it is created, and a JDK XML parser factory
+     * reads the limits when it is created.
+     */
+    static void initializeSmack()
+    {
+        Smack.INSTANCE.initialize(false);
     }
 
     /**
