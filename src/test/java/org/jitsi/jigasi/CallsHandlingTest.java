@@ -141,6 +141,8 @@ public class CallsHandlingTest
     public void testIncomingSipCall()
         throws Exception
     {
+        Set<String> timerThreadsBefore = getTimerThreadNames();
+
         // Once the chat room is joined the focus sends
         // session-initiate request to new participant.
         focus.setup();
@@ -171,6 +173,27 @@ public class CallsHandlingTest
         callStateWatch.waitForState(
             session.getJvbCall(), CallState.CALL_ENDED, STATE_TIMEOUT);
         assertFalse(jvbConfRoom.isJoined());
+
+        // A call must not leave a java.util.Timer thread behind.
+        Set<String> newTimerThreads = getTimerThreadNames();
+        newTimerThreads.removeAll(timerThreadsBefore);
+        assertEquals(Collections.emptySet(), newTimerThreads, "the call left timer threads behind");
+    }
+
+    /**
+     * Returns the names of the live threads of java.util.Timer instances created without a name.
+     */
+    private static Set<String> getTimerThreadNames()
+    {
+        Set<String> names = new HashSet<>();
+        for (Thread t : Thread.getAllStackTraces().keySet())
+        {
+            if (t.isAlive() && t.getName().startsWith("Timer-"))
+            {
+                names.add(t.getName());
+            }
+        }
+        return names;
     }
 
     //@Test //is called from test multiple time

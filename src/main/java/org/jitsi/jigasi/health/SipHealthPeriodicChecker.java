@@ -254,12 +254,21 @@ class SipHealthPeriodicChecker
 
             if (retryOnFailure)
             {
-                new Timer().schedule(new TimerTask()
+                Timer retryTimer = new Timer("jigasi-sip-health-retry", true);
+                retryTimer.schedule(new TimerTask()
                 {
                     @Override
                     public void run()
                     {
-                        doRunInternal(false);
+                        try
+                        {
+                            doRunInternal(false);
+                        }
+                        finally
+                        {
+                            // ends the thread of the timer, which otherwise lives until the timer is collected
+                            retryTimer.cancel();
+                        }
                     }
                 }, CHECK_RETRY_INTERVAL*1000);
             }
