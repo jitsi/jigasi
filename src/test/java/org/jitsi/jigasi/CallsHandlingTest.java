@@ -418,6 +418,50 @@ public class CallsHandlingTest
         CallManager.hangupCall(sipCall);
     }
 
+    /**
+     * The caller hangs up while jigasi is joining the room, and the invite from the focus comes in the few seconds
+     * before the session ends. Jigasi must not answer the invite, and must hang it up when the session ends.
+     */
+    @Test
+    public void testInviteAfterSipCallEndedIsNotAnswered()
+        throws OperationFailedException, OperationNotSupportedException, InterruptedException
+    {
+        logger.info("Starting testInviteAfterSipCallEndedIsNotAnswered");
+
+        focus.setBeforeInvite(() -> {
+            Iterator<? extends Call> calls = sipProvider.getTelephony().getActiveCalls();
+            while (calls.hasNext())
+            {
+                MockCall call = (MockCall) calls.next();
+                if (call.getCallState() != CallState.CALL_ENDED)
+                {
+                    call.remoteHangup(487, "Request Terminated");
+                }
+            }
+        });
+        focus.setup();
+
+        MockCall sipCall = sipProvider.getTelephony().mockIncomingGatewayCall("calee", roomName);
+
+        // Wait for the focus to send the invite.
+        long deadline = System.currentTimeMillis() + STATE_TIMEOUT;
+        while (focus.getCall() == null && System.currentTimeMillis() < deadline)
+        {
+            Thread.sleep(50);
+        }
+        Call jvbInvite = focus.getCall();
+        assertNotNull(jvbInvite, "focus should have sent a session-initiate");
+
+        CallStateListener callStateWatch = new CallStateListener();
+        callStateWatch.waitForState(sipCall, CallState.CALL_ENDED, STATE_TIMEOUT);
+        callStateWatch.waitForState(jvbInvite, CallState.CALL_ENDED, STATE_TIMEOUT);
+
+        assertEquals(CallState.CALL_ENDED, jvbInvite.getCallState(), "the invite was not hung up");
+        assertFalse(focus.isInviteAnswered(), "the invite was answered after the SIP call ended");
+
+        logger.info("Finished testInviteAfterSipCallEndedIsNotAnswered");
+    }
+
     @Test
     public void testCallControl()
         throws Exception

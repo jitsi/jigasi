@@ -72,6 +72,24 @@ public class MockCall
         }
     }
 
+    /**
+     * Ends the call the way the remote side does it, with a reason, before it was answered.
+     */
+    public synchronized void remoteHangup(int reasonCode, String reason)
+    {
+        MockCallPeer peer = getCallPeerList().get(0);
+        CallPeerChangeEvent cause = new CallPeerChangeEvent(
+            peer, CallPeerChangeEvent.CALL_PEER_STATE_CHANGE, peer.getState(), CallPeerState.DISCONNECTED,
+            reason, reasonCode);
+
+        setCallState(CallState.CALL_ENDED, cause);
+
+        for (MockCallPeer p : getCallPeerList())
+        {
+            p.setState(CallPeerState.DISCONNECTED, reason, reasonCode);
+        }
+    }
+
     @Override
     public String toString()
     {
