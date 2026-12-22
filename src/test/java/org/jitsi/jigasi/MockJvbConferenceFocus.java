@@ -210,6 +210,11 @@ public class MockJvbConferenceFocus
                 }
             }
         });
+        // The invite is answered on other threads, so this can happen before the listener is added.
+        if (CallState.CALL_IN_PROGRESS.equals(xmppCall.getCallState()))
+        {
+            inviteAnswered = true;
+        }
 
         logger.info(
             myName + " is inviting " + member.getName()
