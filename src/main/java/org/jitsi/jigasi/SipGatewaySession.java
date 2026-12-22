@@ -504,6 +504,18 @@ public class SipGatewaySession
 
     void onConferenceCallInvited(Call incomingCall)
     {
+        Call sipCall = this.sipCall;
+        // For an outgoing call the SIP call is made only after the invite, so null is expected there.
+        if (sipCall == null ? destination == null : sipCall.getCallState() == CallState.CALL_ENDED)
+        {
+            // The SIP call ended while we were joining the room, and the session ends a few seconds later. An ended
+            // call has left its CallConference, and getConference() would create a new one that holds the ended
+            // call forever: once the conference call joins it, the conference never becomes empty and its RTP
+            // translator is never disposed. Leave the invite unanswered: stopping the conference hangs it up.
+            logger.info("SIP call already ended, not answering the conference call.");
+            return;
+        }
+
         // Incoming SIP connection mode sets common conference here
         if (destination == null)
         {

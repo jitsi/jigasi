@@ -52,6 +52,17 @@ public class MockJvbConferenceFocus
     private boolean leaveRoomAfterInvite;
 
     /**
+     * If set, the focus sends the invite from another thread, after the member has finished joining, and runs this
+     * just before it.
+     */
+    private volatile Runnable beforeInvite;
+
+    /**
+     * Whether the last invite was answered: its call went in progress.
+     */
+    private volatile boolean inviteAnswered;
+
+    /**
      * When set, the session-initiate is sent from this JID instead of the focus occupant JID of the room. Used by the
      * tests to exercise the reject path (an invite that does not come from the focus).
      */
@@ -128,6 +139,23 @@ public class MockJvbConferenceFocus
         return xmppCall;
     }
 
+    /**
+     * Sets something to run just before the focus sends the invite. The invite is then sent from another thread,
+     * after the member has finished joining.
+     */
+    public void setBeforeInvite(Runnable beforeInvite)
+    {
+        this.beforeInvite = beforeInvite;
+    }
+
+    /**
+     * Returns whether the last invite was answered: its call went in progress.
+     */
+    public boolean isInviteAnswered()
+    {
+        return inviteAnswered;
+    }
+
     public MockMultiUserChat getChatRoom()
     {
         return chatRoom;
@@ -135,14 +163,58 @@ public class MockJvbConferenceFocus
 
     private void inviteToConference(ChatRoomMember member)
     {
+        Runnable beforeInvite = this.beforeInvite;
+        if (beforeInvite == null)
+        {
+            sendInvite(member);
+            return;
+        }
+
+        new Thread(() ->
+        {
+            try
+            {
+                // let the member finish joining the room
+                Thread.sleep(500);
+            }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+                return;
+            }
+
+            beforeInvite.run();
+            sendInvite(member);
+        }).start();
+    }
+
+    private void sendInvite(ChatRoomMember member)
+    {
         MockBasicTeleOpSet xmppTele
             = (MockBasicTeleOpSet) member.getProtocolProvider()
                     .getOperationSet(OperationSetBasicTelephony.class);
 
         // Mimic the focus sending the session-initiate from its occupant JID in the room (<room JID>/<focus>).
         String from = inviteFrom != null ? inviteFrom : roomName + "/" + myName;
+        inviteAnswered = false;
         xmppCall
             = xmppTele.createIncomingCall(from);
+        xmppCall.addCallChangeListener(new CallChangeAdapter()
+        {
+            @Override
+            public void callStateChanged(CallChangeEvent evt)
+            {
+                if (CallState.CALL_IN_PROGRESS.equals(evt.getNewValue()))
+                {
+                    inviteAnswered = true;
+                }
+            }
+        });
+        // The invite is answered on other threads, so this can happen before the listener is added.
+        if (CallState.CALL_IN_PROGRESS.equals(xmppCall.getCallState()))
+        {
+            inviteAnswered = true;
+        }
 
         logger.info(
             myName + " is inviting " + member.getName()

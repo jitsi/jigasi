@@ -185,10 +185,12 @@ public class SoundNotificationManager
     private static final long PARTICIPANT_JOINED_RATE_TIMEOUT_MS = 30000;
 
     /**
-     * Timer trigger notification when a participant is the only one
-     * in the conference for a certain amount of time.
+     * Triggers the notification when a participant is the only one in the conference for a certain amount of time.
+     * One timer for all calls: a timer per call would keep a thread for each call until the garbage collector
+     * finalizes the timer, which with a mostly idle heap can take days.
      */
-    private Timer participantAloneNotificationTimerLazy = null;
+    private static final Timer participantAloneNotificationTimer
+        = new Timer("jigasi-participant-alone-notification", true);
 
     /**
      * Task to trigger notification when the participant is the only one
@@ -200,6 +202,11 @@ public class SoundNotificationManager
      * To sync schedule and cancel the participant alone notification.
      */
     private final Object participantAloneNotificationSync = new Object();
+
+    /**
+     * Set by {@link #stop()}. Once set, no participant alone notification is scheduled.
+     */
+    private boolean stopped = false;
 
     /**
      * A queue of files to be played when the call is connected.
@@ -488,6 +495,12 @@ public class SoundNotificationManager
      */
     public void stop()
     {
+        synchronized(participantAloneNotificationSync)
+        {
+            stopped = true;
+            cancelAloneNotification();
+        }
+
         this.playbackQueue.stopAtNextPlayback();
     }
 
@@ -535,24 +548,30 @@ public class SoundNotificationManager
         {
             this.cancelAloneNotification();
 
+            if (stopped)
+            {
+                return;
+            }
+
             this.participantAloneNotificationTask
                 = new TimerTask()
             {
                 @Override
                 public void run()
                 {
+                    // an exception would stop the shared timer for every call
                     try
                     {
                         playParticipantAloneNotification();
                     }
-                    catch(Exception ex)
+                    catch(Throwable t)
                     {
-                        logger.error(ex.getMessage(), ex);
+                        logger.error(t.getMessage(), t);
                     }
                 }
             };
 
-            getParticipantAloneNotificationTimer().schedule(this.participantAloneNotificationTask, timeout);
+            participantAloneNotificationTimer.schedule(this.participantAloneNotificationTask, timeout);
         }
     }
 
@@ -566,6 +585,7 @@ public class SoundNotificationManager
             if (this.participantAloneNotificationTask != null)
             {
                 this.participantAloneNotificationTask.cancel();
+                this.participantAloneNotificationTask = null;
             }
         }
     }
@@ -810,23 +830,6 @@ public class SoundNotificationManager
         {
             logger.error(ex.getMessage());
         }
-    }
-
-    /**
-     * Returns a new Timer that will trigger playback for
-     * PARTICIPANT_ALONE notification.
-     *
-     * @return participantAloneNotificationTimerLazy
-     */
-    private Timer getParticipantAloneNotificationTimer()
-    {
-        if (this.participantAloneNotificationTimerLazy == null)
-        {
-            this.participantAloneNotificationTimerLazy
-                = new Timer();
-        }
-
-        return participantAloneNotificationTimerLazy;
     }
 
     /**
